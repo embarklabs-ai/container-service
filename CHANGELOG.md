@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.9.1
+
+### Bugfixes
+* [#32](https://github.com/NrgXnat/container-service/pull/32): Listing every container no longer loads them all into memory at once. `GET /xapi/containers` and `GET /xapi/projects/{project}/containers`, without `nonfinalized=true`, used to read the whole list, with each container's history, mounts, inputs and outputs, before writing any of it. On a site with a large container history one request could run XNAT out of memory, and it kept going after the client gave up. The list is now read 100 containers at a time and each batch is written out before the next is read, so memory use no longer grows with the number of containers, and the request stops when the client disconnects. Each batch loads its containers' history, mounts, inputs and outputs in a few queries, instead of a few per container. Looking up a container by name (`GET /xapi/container/name/{name}` and `GET /xapi/projects/{project}/containers/name/{name}`) read the same full list, and now reads it the same way and stops at the first match.
+    * The response is otherwise unchanged, except that containers are listed in database id order. The order was not defined before.
+    * An error after the response has started ends it early, leaving incomplete JSON, rather than returning an error status.
+    * Optional, for a large site: the tables these queries read have no index on their container column, so each query scans the whole table. These indexes make the list faster, and every container lookup too. `CONCURRENTLY` builds them without blocking writes, before or after the upgrade:
+      ```sql
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_history_container_entity ON xhbm_container_entity_history (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_input_container_entity ON xhbm_container_entity_input (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_mount_container_entity ON xhbm_container_entity_mount (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_output_container_entity ON xhbm_container_entity_output (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_log_paths_container_entity ON xhbm_container_entity_log_paths (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_swarm_constraints_container_entity ON xhbm_container_entity_swarm_constraints (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_output_tags_container_entity_output ON xhbm_container_entity_output_tags (container_entity_output);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_mount_files_entity_container_entity_mount ON xhbm_container_mount_files_entity (container_entity_mount);
+      ```
+
 ## 3.9.0
 
 ### Compatibility
