@@ -18,6 +18,7 @@
       CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_mount_files_entity_container_entity_mount ON xhbm_container_mount_files_entity (container_entity_mount);
       ```
       An interrupted `CONCURRENTLY` build leaves an invalid index behind, which `IF NOT EXISTS` then skips and queries don't use. `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` lists any; drop each with `DROP INDEX CONCURRENTLY` and run its statement again.
+* [#30](https://github.com/NrgXnat/container-service/pull/30): On the Docker backend, a container whose exit event was lost no longer stays "Running" forever. The Docker daemon keeps only its last 256 events, so on a busy host a container's `die` could be gone before the status updater's next poll. The updater now checks Docker for containers that exited without an event and finalizes them, and logs a warning for each. Containers already stuck this way are finalized on the first run after upgrade, if they still exist in Docker. Swarm and Kubernetes are unchanged.
 
 ## 3.9.0
 
