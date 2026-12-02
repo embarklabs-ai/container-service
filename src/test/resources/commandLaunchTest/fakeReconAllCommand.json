@@ -1,0 +1,110 @@
+{
+    "name": "fake recon-all",
+    "description": "Mimics what I think a recon-all command would be, but with a different command-line.",
+    "type": "docker",
+    "image": "busybox:latest",
+    "command-line": "echo recon-all #SUBJECT_ID# #OTHER_ARGS# >> /output/out.txt; ls /input >> /output/out.txt" ,
+    "override-entrypoint": true,
+    "mounts": [
+        {
+            "name": "input",
+            "writable": "false",
+            "path": "/input"
+        },
+        {
+            "name": "output",
+            "writable": "true",
+            "path": "/output"
+        }
+    ],
+    "inputs": [
+        {
+            "name": "subject-id",
+            "replacement-key": "#SUBJECT_ID#",
+            "command-line-flag": "-s"
+        },
+        {
+            "name": "other-recon-all-args",
+            "description": "Arguments to pass to recon-all",
+            "default-value": "-all",
+            "replacement-key": "#OTHER_ARGS#"
+        }
+    ],
+    "outputs": [
+        {
+            "name": "data",
+            "mount": "output",
+            "path": "#SUBJECT_ID#",
+            "required": false
+        },
+        {
+            "name": "text-file",
+            "mount": "output",
+            "path": "out.txt",
+            "required": true
+        }
+    ],
+    "xnat": [
+        {
+            "name": "recon-all-session",
+            "label": "Recon-all",
+            "description": "launch the fake recon-all command with a session input",
+            "external-inputs": [
+                {
+                    "name": "T1-scantype",
+                    "description": "Scantype of T1 scans",
+                    "type": "string",
+                    "default-value": "pipelines/mr_scan_types"
+                },
+                {
+                    "name": "session",
+                    "description": "Input session",
+                    "type": "Session",
+                    "required": true
+                }
+            ],
+            "derived-inputs": [
+                {
+                    "name": "label",
+                    "description": "Session label. Used as Freesurfer subject identifier.",
+                    "type": "string",
+                    "required": true,
+                    "derived-from-wrapper-input": "session",
+                    "derived-from-xnat-object-property": "label",
+                    "provides-value-for-command-input": "subject-id"
+                },
+                {
+                    "name": "T1",
+                    "description": "Input T1 scan",
+                    "type": "Scan",
+                    "derived-from-wrapper-input": "session",
+                    "matcher": "@.scan-type == '#T1-scantype#'"
+                },
+                {
+                    "name": "resource",
+                    "description": "Input resource: DICOM or NIFTI",
+                    "type": "Resource",
+                    "derived-from-wrapper-input": "T1",
+                    "matcher": "@.label in [\"DICOM\", \"NIFTI\"]",
+                    "provides-files-for-command-mount": "input"
+                }
+            ],
+            "output-handlers": [
+                {
+                    "name": "data-output",
+                    "accepts-command-output": "data",
+                    "as-a-child-of": "session",
+                    "type": "Resource",
+                    "label": "DATA"
+                },
+                {
+                    "name": "text-file-output",
+                    "accepts-command-output": "text-file",
+                    "as-a-child-of": "session",
+                    "type": "Resource",
+                    "label": "TEXT"
+                }
+            ]
+        }
+    ]
+}

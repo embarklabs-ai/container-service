@@ -1,0 +1,581 @@
+package org.nrg.containers;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.dockerjava.api.model.SwarmNode;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.SystemUtils;
+import org.junit.*;
+import org.junit.rules.TemporaryFolder;
+import org.junit.rules.TestRule;
+import org.junit.rules.TestWatcher;
+import org.junit.runner.Description;
+import org.junit.runner.RunWith;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+import org.nrg.containers.api.DockerControlApi;
+import org.nrg.containers.config.EventPullingIntegrationTestConfig;
+import org.nrg.containers.model.command.auto.Command;
+import org.nrg.containers.model.command.auto.Command.CommandWrapper;
+import org.nrg.containers.model.command.auto.LaunchUi;
+import org.nrg.containers.model.container.auto.Container;
+import org.nrg.containers.model.server.docker.Backend;
+import org.nrg.containers.model.server.docker.DockerServerBase;
+import org.nrg.containers.model.server.docker.DockerServerBase.DockerServer;
+import org.nrg.containers.model.xnat.FakeWorkflow;
+import org.nrg.containers.model.xnat.Session;
+import org.nrg.containers.model.xnat.XnatModelObject;
+import org.nrg.containers.services.CommandService;
+import org.nrg.containers.services.ContainerService;
+import org.nrg.containers.services.DockerServerService;
+import org.nrg.containers.services.impl.CommandResolutionServiceImpl;
+import org.nrg.containers.utils.BackendConfig;
+import org.nrg.containers.utils.ContainerServicePermissionUtils;
+import org.nrg.containers.utils.StaticMocks;
+import org.nrg.containers.utils.TestingUtils;
+import org.nrg.xdat.entities.AliasToken;
+import org.nrg.xdat.preferences.SiteConfigPreferences;
+import org.nrg.xdat.security.helpers.Users;
+import org.nrg.xdat.security.services.PermissionsServiceI;
+import org.nrg.xdat.security.services.UserManagementServiceI;
+import org.nrg.xdat.services.AliasTokenService;
+import org.nrg.xdat.servlet.XDATServlet;
+import org.nrg.xft.ItemI;
+import org.nrg.xft.XFTItem;
+import org.nrg.xft.event.EventDetails;
+import org.nrg.xft.event.persist.PersistentWorkflowI;
+import org.nrg.xft.event.persist.PersistentWorkflowUtils;
+import org.nrg.xft.schema.XFTManager;
+import org.nrg.xft.security.UserI;
+import org.nrg.xnat.helpers.uri.UriParserUtils;
+import org.nrg.xnat.services.archive.CatalogService;
+import org.nrg.xnat.utils.WorkflowUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.junit4.SpringJUnit4ClassRunner;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.io.File;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static org.awaitility.Awaitility.await;
+import static org.hamcrest.Matchers.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThat;
+import static org.junit.Assume.assumeThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.nrg.containers.model.command.entity.CommandType.DOCKER_SETUP;
+import static org.nrg.containers.model.command.entity.CommandType.DOCKER_WRAPUP;
+
+@Slf4j
+@RunWith(SpringJUnit4ClassRunner.class)
+@ContextConfiguration(classes = EventPullingIntegrationTestConfig.class)
+@Transactional
+public class SwarmConstraintsIntegrationTest {
+    private StaticMocks.Registration staticMocks;
+    private UserI mockUser;
+    private String buildDir;
+    private String archiveDir;
+
+    private final String FAKE_USER = "mockUser";
+    private final String FAKE_EMAIL = "user@email.com";
+    private final String FAKE_ALIAS = "alias";
+    private final String FAKE_SECRET = "secret";
+    private final String FAKE_HOST = "mock://url";
+    private FakeWorkflow fakeWorkflow = new FakeWorkflow();
+
+    private final static String LABEL_NAME = "cstesttype";
+    private final static String CONSTRAINT_LABEL_ATTRIBUTE = "node.labels." + LABEL_NAME;
+    private final static String CORRECT_LABEL_VALUE = "Fun";
+    private final static String INCORRECT_LABEL_VALUE = "NOT " + CORRECT_LABEL_VALUE;
+    private final static String RED_HERRING_LABEL_VALUE = "Boring";
+
+    private final static DockerServerBase.DockerServerSwarmConstraint IS_MANAGER_NODE_UNSETTABLE_CONSTRAINT =
+            DockerServerBase.DockerServerSwarmConstraint.builder()
+                    .id(0L)
+                    .attribute("node.role")
+                    .comparator("==")
+                    .values(Collections.singletonList("manager"))
+                    .userSettable(false)
+                    .build();
+    private final static DockerServerBase.DockerServerSwarmConstraint SETTABLE_CONSTRAINT =
+            DockerServerBase.DockerServerSwarmConstraint.builder()
+                    .id(0L)
+                    .attribute(CONSTRAINT_LABEL_ATTRIBUTE)
+                    .comparator("==")
+                    .values(Arrays.asList(CORRECT_LABEL_VALUE, INCORRECT_LABEL_VALUE, RED_HERRING_LABEL_VALUE))
+                    .userSettable(true)
+                    .build();
+
+    private final static List<DockerServerBase.DockerServerSwarmConstraint> DEFAULT_SWARM_SERVER_CONSTRAINTS =
+            Arrays.asList(IS_MANAGER_NODE_UNSETTABLE_CONSTRAINT, SETTABLE_CONSTRAINT);
+    private final static Map<String, String> DEFAULT_MANAGER_NODE_LABELS = new HashMap<>();
+    static {
+        DEFAULT_MANAGER_NODE_LABELS.put(LABEL_NAME, CORRECT_LABEL_VALUE);
+    }
+
+    private final static LaunchUi.LaunchUiServerConstraintSelected CORRECT_SELECTED_CONSTRAINT =
+            LaunchUi.LaunchUiServerConstraintSelected.builder()
+                    .attribute(CONSTRAINT_LABEL_ATTRIBUTE)
+                    .value(CORRECT_LABEL_VALUE)
+                    .build();
+    private final static LaunchUi.LaunchUiServerConstraintSelected INCORRECT_SELECTED_CONSTRAINT =
+            LaunchUi.LaunchUiServerConstraintSelected.builder()
+                    .attribute(CONSTRAINT_LABEL_ATTRIBUTE)
+                    .value(INCORRECT_LABEL_VALUE)
+                    .build();
+
+    private final List<String> containersToCleanUp = new ArrayList<>();
+    private final List<String> imagesToCleanUp = new ArrayList<>();
+    private final Map<String, Map<String, String>> nodeLabelsToReset = new HashMap<>();
+
+    private DockerServer.Builder dockerServerBuilder;
+
+    @Autowired private CommandService commandService;
+    @Autowired private ContainerService containerService;
+    @Autowired private DockerControlApi controlApi;
+    @Autowired private AliasTokenService mockAliasTokenService;
+    @Autowired private DockerServerService dockerServerService;
+    @Autowired private SiteConfigPreferences mockSiteConfigPreferences;
+    @Autowired private UserManagementServiceI mockUserManagementServiceI;
+    @Autowired private PermissionsServiceI mockPermissionsServiceI;
+    @Autowired private CatalogService mockCatalogService;
+    @Autowired private ObjectMapper mapper;
+
+    private CommandWrapper sleeperWrapper;
+
+    @Rule public TemporaryFolder folder = new TemporaryFolder(new File(System.getProperty("user.dir") + "/build"));
+
+    @Rule
+    public TestRule watcher = new TestWatcher() {
+        protected void starting(Description description) {
+            log.info("BEGINNING TEST " + description.getMethodName());
+        }
+
+        protected void finished(Description description) {
+            log.info("ENDING TEST " + description.getMethodName());
+        }
+    };
+
+    @BeforeClass
+    public static void setupClass() {
+        TestingUtils.skipIfNotRunningIntegrationTests();
+    }
+
+    @Before
+    public void setup() throws Exception {
+        // Mock out the prefs bean
+        // Mock the userI
+        mockUser = mock(UserI.class);
+        when(mockUser.getLogin()).thenReturn(FAKE_USER);
+        when(mockUser.getUsername()).thenReturn(FAKE_USER);
+        when(mockUser.getEmail()).thenReturn(FAKE_EMAIL);
+        staticMocks = StaticMocks.openOnEveryThread(this::configureStaticMocks);
+
+        // Permissions
+        when(mockPermissionsServiceI.canEdit(Mockito.any(UserI.class), Mockito.any(ItemI.class))).thenReturn(Boolean.TRUE);
+
+        // Mock the user management service
+        when(mockUserManagementServiceI.getUser(FAKE_USER)).thenReturn(mockUser);
+
+        // Mock the aliasTokenService
+        final AliasToken mockAliasToken = new AliasToken();
+        mockAliasToken.setAlias(FAKE_ALIAS);
+        mockAliasToken.setSecret(FAKE_SECRET);
+        when(mockAliasTokenService.issueTokenForUser(mockUser)).thenReturn(mockAliasToken);
+
+        // Mock the site config preferences
+        buildDir = folder.newFolder().getAbsolutePath();
+        archiveDir = folder.newFolder().getAbsolutePath();
+        when(mockSiteConfigPreferences.getSiteUrl()).thenReturn(FAKE_HOST);
+        when(mockSiteConfigPreferences.getBuildPath()).thenReturn(buildDir); // transporter makes a directory under build
+        when(mockSiteConfigPreferences.getArchivePath()).thenReturn(archiveDir); // container logs get stored under archive
+        when(mockSiteConfigPreferences.getProperty("processingUrl", FAKE_HOST)).thenReturn(FAKE_HOST);
+
+        // mock external FS check
+        when(mockCatalogService.hasRemoteFiles(eq(mockUser), any(String.class))).thenReturn(false);
+
+        // Setup docker server
+
+        final Command sleeper = commandService.create(Command.builder()
+                .name("long-running")
+                .image("busybox:latest")
+                .version("0")
+                .commandLine("/bin/sh -c \"sleep 30\"")
+                .addCommandWrapper(CommandWrapper.builder()
+                        .name("placeholder")
+                        .build())
+                .build());
+        sleeperWrapper = sleeper.xnatCommandWrappers().get(0);
+
+        final BackendConfig backendConfig = TestingUtils.getBackendConfig();
+        dockerServerBuilder = DockerServer.builder()
+                .name("Test server")
+                .host(backendConfig.getContainerHost())
+                .certPath(backendConfig.getCertPath())
+                .lastEventCheckTime(new Date())
+                .backend(Backend.SWARM);
+
+        // Start with no constraints
+        dockerServerService.setServer(dockerServerBuilder.swarmConstraints(Collections.emptyList()).build());
+        TestingUtils.commitTransaction();
+
+        TestingUtils.skipIfCannotConnectToSwarm(controlApi.getDockerClient());
+        assumeThat(SystemUtils.IS_OS_WINDOWS_7, is(false));
+    }
+
+    @After
+    public void cleanup() throws Exception {
+        // Close the static mocks first: once closed, the status updater skips its ticks, so only a tick already in
+        // progress could still restart a service removed below. Null when @Before failed before opening them
+        if (staticMocks != null) {
+            staticMocks.close();
+        }
+        TestingUtils.addRecordedContainers(containerService, containersToCleanUp);
+        TestingUtils.cleanSwarmServices(controlApi.getDockerClient(), containersToCleanUp);
+        TestingUtils.cleanDockerImages(controlApi.getDockerClient(), imagesToCleanUp);
+
+        for (Map.Entry<String, Map<String, String>> entry : nodeLabelsToReset.entrySet()) {
+            String nodeId = entry.getKey();
+            Map<String, String> originalLabels = entry.getValue();
+            SwarmNode current = controlApi.getDockerClient()
+                    .listSwarmNodesCmd()
+                    .withIdFilter(Collections.singletonList(nodeId))
+                    .exec()
+                    .stream()
+                    .findFirst()
+                    .orElseThrow(() -> new Exception("Node not found"));
+            controlApi.getDockerClient().updateSwarmNodeCmd()
+                    .withSwarmNodeId(nodeId)
+                    .withVersion(current.getVersion().getIndex())
+                    .withSwarmNodeSpec(current.getSpec().withLabels(originalLabels))
+                    .exec();
+        }
+        nodeLabelsToReset.clear();
+    }
+
+    /**
+     * Also opened on the status updater's and JMS listeners' threads, so it reads the current test's fields rather
+     * than capturing them.
+     */
+    private void configureStaticMocks(final StaticMocks mocks) {
+        mocks.mock(XFTManager.class).when(XFTManager::isInitialized).thenReturn(true);
+        mocks.mock(XDATServlet.class).when(XDATServlet::isDatabasePopulateOrUpdateCompleted).thenReturn(true);
+        final MockedStatic<Users> users = mocks.mock(Users.class);
+        users.when(() -> Users.getUser(FAKE_USER)).thenReturn(mockUser);
+        // The status updater and the Waiting-event handler act as the admin user
+        users.when(Users::getAdminUser).thenReturn(mockUser);
+        mocks.mock(UriParserUtils.class);
+        // WorkflowUtils.save needs no stub: void methods on a static mock already do nothing
+        mocks.mock(WorkflowUtils.class)
+                .when(() -> WorkflowUtils.getUniqueWorkflow(mockUser, fakeWorkflow.getWorkflowId().toString()))
+                .thenReturn(fakeWorkflow);
+        // We can't load the XFT item in the session; only used for a permission check that is mocked anyway
+        mocks.mock(Session.class)
+                .when(() -> Session.loadXnatImageSessionData(any(String.class), eq(mockUser)))
+                .thenReturn(null);
+        mocks.mock(ContainerServicePermissionUtils.class)
+                // The project is null for launches without one; any(String.class) stopped matching null in Mockito 2
+                .when(() -> ContainerServicePermissionUtils.canCreateOutputObject(
+                        eq(mockUser), nullable(String.class), any(XnatModelObject.class), any(Command.CommandWrapperOutput.class)))
+                .thenReturn(true);
+    }
+
+    private List<DockerServerBase.DockerServerSwarmConstraint> setUpServerWithConstraints() throws Exception {
+        // We will do two things here:
+        //  1. Add labels to a manager node.
+        //     (We target manager bc every swarm has one, some test ones may not have workers.)
+        //  2. Add constraint values to our DockerServer instance that are capable of matching the manager node.
+        // The various tests will launch containers with inputs that either do or don't match the constraints.
+
+        // The server constraints
+        final List<DockerServerBase.DockerServerSwarmConstraint> constraints = new ArrayList<>(DEFAULT_SWARM_SERVER_CONSTRAINTS);
+
+        // Find manager
+        List<SwarmNode> managerNodes = controlApi.getDockerClient().listSwarmNodesCmd().withRoleFilter(Collections.singletonList("manager")).exec();
+        assertThat(managerNodes.size(), greaterThan(0));
+        SwarmNode managerNode = managerNodes.get(0);
+
+        // Add test labels
+        Map<String, String> oldLabels = managerNode.getSpec().getLabels();
+        Map<String, String> labelsToAdd = new HashMap<>(DEFAULT_MANAGER_NODE_LABELS);
+
+        if (managerNodes.size() > 1) {
+            // We have multiple manager nodes
+            // We only want to target one, so we need to isolate it.
+            // Add a new label to the node + a criterion on our settings that matches the label
+            final String uniqueLabelName = UUID.randomUUID().toString();
+            final String uniqueLabelValue = UUID.randomUUID().toString();
+
+            // Add this unique value to our swarm constraints
+            constraints.add(DockerServerBase.DockerServerSwarmConstraint.builder()
+                    .id(0L)
+                    .attribute("node.labels." + uniqueLabelName)
+                    .comparator("==")
+                    .values(Collections.singletonList(uniqueLabelValue))
+                    .userSettable(false)
+                    .build()
+            );
+
+            // Add label to manager node so we can isolate it
+            labelsToAdd.put(uniqueLabelName, uniqueLabelValue);
+        }
+
+        // Ensure we clean up node label changes
+        nodeLabelsToReset.put(managerNode.getId(), oldLabels);
+        Map<String, String> newLabels = new HashMap<>(oldLabels);
+        newLabels.putAll(labelsToAdd);
+
+        // Update manager node to match constraints
+        controlApi.getDockerClient().updateSwarmNodeCmd()
+                .withSwarmNodeId(managerNode.getId())
+                .withVersion(managerNode.getVersion().getIndex())
+                .withSwarmNodeSpec(managerNode.getSpec().withLabels(newLabels))
+                .exec();
+
+        // Add constraints to DockerServer settings
+        DockerServer server = dockerServerBuilder
+                .swarmConstraints(constraints)
+                .build();
+
+        dockerServerService.setServer(server);
+        TestingUtils.commitTransaction();
+
+        return constraints;
+    }
+
+    @Test
+    @DirtiesContext
+    public void testAlwaysRunIfNoConstraints() throws Exception {
+        // Server currently has no constraints defined
+        assertThat(dockerServerService.getServer().swarmConstraints(), is(either(empty()).or(nullValue())));
+
+        log.debug("Launching with no constraints");
+        containerService.queueResolveCommandAndLaunchContainer(null, sleeperWrapper.id(),
+                0L, null, Collections.emptyMap(), mockUser, fakeWorkflow);
+        TestingUtils.commitTransaction();
+        Container service = TestingUtils.getContainerFromWorkflow(containerService, fakeWorkflow);
+        containersToCleanUp.add(service.serviceId());
+
+        log.debug("Waiting for service to start running...");
+        await().until(TestingUtils.serviceIsRunning(controlApi.getDockerClient(), service)); //Running = success!
+        log.debug("SUCCESS: Service is running");
+    }
+
+    @Test
+    @DirtiesContext
+    public void testRunIfConstraintsAreSatisfied() throws Exception {
+        // Set up DockerService constraints + node labels
+        setUpServerWithConstraints();
+
+        // Launch with a matching constraint
+        Map<String, String> userInputs = new HashMap<>();
+        userInputs.put(CommandResolutionServiceImpl.swarmConstraintsTag,
+                mapper.writeValueAsString(Collections.singletonList(CORRECT_SELECTED_CONSTRAINT)));
+
+        log.debug("Launching with satisfiable constraints");
+        containerService.queueResolveCommandAndLaunchContainer(null, sleeperWrapper.id(),
+                0L, null, userInputs, mockUser, fakeWorkflow);
+        TestingUtils.commitTransaction();
+        Container service = TestingUtils.getContainerFromWorkflow(containerService, fakeWorkflow);
+        containersToCleanUp.add(service.serviceId());
+
+        // Check that service does run
+        log.debug("Waiting for service to start running...");
+        await().until(TestingUtils.serviceIsRunning(controlApi.getDockerClient(), service)); //Running = success!
+        log.debug("SUCCESS: Service is running");
+    }
+
+    @Test
+    @DirtiesContext
+    public void testDoNotRunIfConstraintsAreNotSatisfied() throws Exception {
+        // Set up DockerService constraints + node labels
+        setUpServerWithConstraints();
+
+        // Launch with a non-matching constraint
+        Map<String, String> userInputs = new HashMap<>();
+        userInputs.put(CommandResolutionServiceImpl.swarmConstraintsTag,
+                mapper.writeValueAsString(Collections.singletonList(INCORRECT_SELECTED_CONSTRAINT)));
+
+        log.debug("Launching with non-satisfiable constraints");
+        containerService.queueResolveCommandAndLaunchContainer(null, sleeperWrapper.id(),
+                0L, null, userInputs, mockUser, fakeWorkflow);
+        TestingUtils.commitTransaction();
+        Container service = TestingUtils.getContainerFromWorkflow(containerService, fakeWorkflow);
+        containersToCleanUp.add(service.serviceId());
+
+        // Check that service is created
+        log.debug("Waiting for service to be created...");
+        await().until(() -> {
+            try {
+                return "pending".equals(containerService.get(service.serviceId()).status());
+            } catch (Exception e) {
+                return false;
+            }
+        });
+        // Check that service is not running
+        log.debug("Service was created. Checking that service is not running");
+        assertEquals(TestingUtils.serviceIsRunning(controlApi.getDockerClient(), service, true).call(), false);
+        log.debug("SUCCESS: Service is not running");
+    }
+
+    @Test
+    @DirtiesContext
+    public void testConstraintsWithSetupAndWrapup() throws Exception {
+        // Set up DockerService constraints + node labels
+        final List<DockerServerBase.DockerServerSwarmConstraint> constraints = setUpServerWithConstraints();
+
+        // make a list for comparison
+        String[] expectedConstraints = constraints.stream().map(c -> {
+            if (c.attribute().equals(CONSTRAINT_LABEL_ATTRIBUTE)) {
+                return c.asStringConstraint(CORRECT_LABEL_VALUE);
+            } else {
+                return c.asStringConstraint();
+            }
+        }).toArray(String[]::new);
+
+        // Define command and wrapper with setup + wrapup
+        String cmd = "/bin/sh -c \"echo hi; exit 0\"";
+        String img = "busybox:latest";
+        String setup = "setup";
+        String wrapup = "wrapup";
+        commandService.create(Command.builder()
+                .name(setup)
+                .image(img)
+                .version("0")
+                .commandLine(cmd)
+                .type(DOCKER_SETUP.getName())
+                .build());
+
+        commandService.create(Command.builder()
+                .name(wrapup)
+                .image(img)
+                .version("0")
+                .commandLine(cmd)
+                .type(DOCKER_WRAPUP.getName())
+                .build());
+
+        final Command main = commandService.create(Command.builder()
+                .name("main")
+                .image(img)
+                .version("0")
+                .commandLine(cmd)
+                .mounts(
+                        Arrays.asList(
+                                Command.CommandMount.create("in", false, "/input"),
+                                Command.CommandMount.create("out", true, "/output")
+                        )
+                )
+                .outputs(Command.CommandOutput.builder()
+                        .name("output")
+                        .mount("out")
+                        .build())
+                .addCommandWrapper(CommandWrapper.builder()
+                        .name("placeholder")
+                        .externalInputs(
+                                Command.CommandWrapperExternalInput.builder()
+                                        .name("session")
+                                        .type("Session")
+                                        .build()
+                        )
+                        .derivedInputs(Command.CommandWrapperDerivedInput.builder()
+                                .name("resource")
+                                .type("Resource")
+                                .providesFilesForCommandMount("in")
+                                .viaSetupCommand(img + ":" + setup)
+                                .derivedFromWrapperInput("session")
+                                .build())
+                        .outputHandlers(Command.CommandWrapperOutput.builder()
+                                .name("output-handler")
+                                .commandOutputName("output")
+                                .targetName("session")
+                                .label("label")
+                                .viaWrapupCommand(img + ":" + wrapup)
+                                .build()
+                        )
+                        .build())
+                .build());
+        TestingUtils.commitTransaction();
+        CommandWrapper wrapper = main.xnatCommandWrappers().get(0);
+
+        // Launch with correct constraint
+        Map<String, String> userInputs = new HashMap<>();
+        userInputs.put(CommandResolutionServiceImpl.swarmConstraintsTag,
+                mapper.writeValueAsString(Collections.singletonList(CORRECT_SELECTED_CONSTRAINT)));
+
+        String uri = TestingUtils.setupSessionMock(folder, mapper, userInputs);
+        TestingUtils.setupMocksForSetupWrapupWorkflow("/archive" + uri, fakeWorkflow, mockCatalogService, mockUser, staticMocks);
+
+        log.debug("Launching with satisfiable constraints + setup + wrapup");
+        containerService.queueResolveCommandAndLaunchContainer(null, wrapper.id(),
+                0L, null, userInputs, mockUser, fakeWorkflow);
+        Container service = TestingUtils.getContainerFromWorkflow(containerService, fakeWorkflow);
+        TestingUtils.commitTransaction();
+
+        log.debug("Waiting until container is finalized");
+        await().atMost(90L, TimeUnit.SECONDS)
+                .until(TestingUtils.containerIsFinalized(containerService, service), is(true));
+        log.debug("Service was finalized");
+
+        final long databaseId = service.databaseId();
+        final Container exited = containerService.get(databaseId);
+        assertThat(fakeWorkflow.getStatus(), is(PersistentWorkflowUtils.COMPLETE));
+
+        List<Container> toCleanup = new ArrayList<>();
+        toCleanup.add(exited);
+        toCleanup.addAll(containerService.retrieveSetupContainersForParent(databaseId));
+        toCleanup.addAll(containerService.retrieveWrapupContainersForParent(databaseId));
+        containersToCleanUp.addAll(toCleanup.stream().map(Container::serviceId)
+                .collect(Collectors.toList()));
+
+        // For the main container + setup + wrapup...
+        for (Container ck : toCleanup) {
+            log.debug("Checking {} container {} {}", ck.subtype(), ck.databaseId(), ck.serviceId());
+            // Each container got the same constraints
+            assertThat(ck.swarmConstraints(), containsInAnyOrder(expectedConstraints));
+
+            // Each exited successfully
+            assertThat(ck.exitCode(), is("0"));
+
+            // Each workflow was marked complete
+            assertThat(ck.status(), is(PersistentWorkflowUtils.COMPLETE));
+        }
+        log.debug("SUCCESS: All constraints were as expected and containers exited successfully");
+    }
+
+    @Test
+    @DirtiesContext
+    public void testDockerBackendIgnoresConstraints() throws Exception {
+        // Add constraints to DockerServer settings, but with Docker backend instead of Swarm
+        DockerServer server = dockerServerBuilder
+                .backend(Backend.DOCKER)
+                .swarmConstraints(DEFAULT_SWARM_SERVER_CONSTRAINTS)
+                .build();
+        dockerServerService.setServer(server);
+        TestingUtils.commitTransaction();
+
+        // We do not set labels on manager node, which means constraints should be unsatisfiable
+
+        // In addition, we pass inputs that also make constraints unsatisfiable
+        Map<String, String> userInputs = new HashMap<>();
+        userInputs.put(CommandResolutionServiceImpl.swarmConstraintsTag,
+                mapper.writeValueAsString(Collections.singletonList(INCORRECT_SELECTED_CONSTRAINT)));
+
+        // Launch on local docker
+        log.debug("Launching on local docker with unsatisfiable constraints");
+        containerService.queueResolveCommandAndLaunchContainer(null, sleeperWrapper.id(),
+                0L, null, userInputs, mockUser, fakeWorkflow);
+        TestingUtils.commitTransaction();
+        Container container = TestingUtils.getContainerFromWorkflow(containerService, fakeWorkflow);
+        containersToCleanUp.add(container.containerId());
+
+        // Expect that constraints are ignored and container runs
+        log.debug("Waiting for container to run...");
+        await().until(TestingUtils.containerIsRunning(controlApi.getDockerClient(), false, container)); //Running = success!
+        log.debug("SUCCESS: Container is running");
+    }
+}

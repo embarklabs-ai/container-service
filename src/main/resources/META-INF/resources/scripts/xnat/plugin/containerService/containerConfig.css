@@ -1,0 +1,83 @@
+.imageContainer {
+    margin: 0 0 2.5em;
+}
+.imageContainer:last-of-type {
+    margin: 0;
+}
+.imageContainer h3 {
+    border: none;
+    /*margin-bottom: 10px;*/
+    overflow: auto;
+    padding: 20px 0 0 2em;
+    position: relative;
+
+}
+.imageContainer h3:before {
+    font-family: "FontAwesome";
+    content: "\f0a0";
+    font-size: 1.5em;
+    color: #808080;
+    position: absolute;
+    top: .9em; left: 1px;
+}
+.commandConfigInputRow {
+    padding: 5px 0;
+}
+.commandConfigInputMain {
+    display: inline-block;
+    width: 70%;
+}
+.commandConfigInputToggle {
+    display: inline-block;
+    width: 30%;
+}
+
+.imageActionList {
+    margin: .25em 0;
+    padding: 0 0 0 2em;
+}
+.imageActionList li + li {
+    margin-top: .5em;
+}
+
+/* enhancement to core XNAT switchbox style. Will be committed back into core code. */
+label.switchbox.disabled {
+    cursor: not-allowed;
+}
+label.switchbox.disabled > input + .switchbox-outer {
+    background: #f3f3f3;
+    border-color: #d3d3d3;
+    box-shadow: none;
+}
+
+/* modal divider */
+
+p.divider,
+div.xnat-dialog > .body p.divider {
+    border-top: 1px solid #ccc;
+    margin-top: 1em;
+    margin-bottom: 2em;
+    padding-top: 1em;
+}
+
+div.swarm-constraint {
+    border: 1px solid #ccc;
+    padding: 5px;
+    margin: 5px;
+    border-radius: 10px;
+}
+div.swarm-constraint a.close{
+    float: right;
+    margin: 0 3px 0 0;
+}
+
+div.kubernetes-toleration {
+    border: 1px solid #ccc;
+    padding: 5px;
+    margin: 5px;
+    border-radius: 10px;
+}
+div.kubernetes-toleration a.close{
+    float: right;
+    margin: 0 3px 0 0;
+}
