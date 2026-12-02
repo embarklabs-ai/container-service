@@ -1,5 +1,7 @@
 # XNAT Container Service
 
+> **This is not the upstream repository.** It holds temporary Embark builds of [NrgXnat/container-service](https://github.com/NrgXnat/container-service) 3.9.x (`3.9.1-INTERNAL`): 3.9.0 plus fixes that upstream has merged for 4.0.0, which requires XNAT 1.11, so that sites on XNAT 1.10 can run them now. See [CHANGELOG.md](CHANGELOG.md) for what's included. It will be deleted once upstream releases those fixes. Report issues and contribute upstream.
+
 [XNAT](https://www.xnat.org/) plugin for controlling containers (primarily [Docker](https://www.docker.com/) containers).
 
 To use it, you will need XNAT 1.10.1 or later, running on Java 21. Sites on XNAT 1.9 should stay on Container Service 3.8.x; see the [compatibility matrix](https://wiki.xnat.org/container-service/container-service-compatibility-matrix) for which version to use with older XNATs. Get the `container-service-<version>-fat.jar` (through one of the methods below) and put it into your `${xnat.home}/plugins` directory. Restart Tomcat and you are ready to run containers. See the [guide to getting started](https://wiki.xnat.org/container-service/getting-started).

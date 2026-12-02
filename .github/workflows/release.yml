@@ -8,9 +8,9 @@ name: release
 # attach the jar. A version that's already released is left
 # alone, so bump build.gradle in the same PR as the change you want released.
 #
-# The platform release manifest pulls the jar from that Release
-# (`repo: embark, github_repo: container-service`, tag = the coordinate's
-# version), the same way as ohif-viewer-xnat-plugin and dicom-query-retrieve.
+# The repository is public, so a platform release manifest downloads the jar
+# from the Release's public URL (`source: url`), with no token:
+#   https://github.com/embarklabs-ai/container-service/releases/download/<version>/container-service-<version>-fat.jar
 #
 # Upstream's build-publish / release-cut-rc / release-promote workflows publish
 # to NRG's JFrog through NrgXnat/xnat-ci-workflows with NRG's credentials, which
