@@ -2,9 +2,10 @@ name: release
 
 # Embark builds of container-service for XNAT 1.10 sites (the 3.9.x line).
 #
-# On every push to main (and on demand): run the tests, build the fat jar, and,
-# if build.gradle's version has no GitHub Release yet, create one tagged with
-# that version and attach the jar. A version that's already released is left
+# On every pull request to main: run the tests and build the fat jar. On every
+# push to main (and on demand from main): the same, and, if build.gradle's
+# version has no GitHub Release yet, create one tagged with that version and
+# attach the jar. A version that's already released is left
 # alone, so bump build.gradle in the same PR as the change you want released.
 #
 # The platform release manifest pulls the jar from that Release
@@ -16,6 +17,8 @@ name: release
 # this org doesn't have, so they are removed here.
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch: {}
 
@@ -41,6 +44,7 @@ jobs:
         run: ./gradlew test fatJar
 
       - name: Create the GitHub Release for this version
+        if: github.ref == 'refs/heads/main' # PRs and other branches only test and build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
