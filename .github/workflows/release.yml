@@ -1,0 +1,74 @@
+name: release
+
+# Embark builds of container-service for XNAT 1.10 sites (the 3.9.x line).
+#
+# On every pull request to main: run the tests and build the fat jar. On every
+# push to main (and on demand from main): the same, and, if build.gradle's
+# version has no GitHub Release yet, create one tagged with that version and
+# attach the jar. A version that's already released is left
+# alone, so bump build.gradle in the same PR as the change you want released.
+#
+# The repository is public, so a platform release manifest downloads the jar
+# from the Release's public URL (`source: url`), with no token:
+#   https://github.com/embarklabs-ai/container-service/releases/download/<version>/container-service-<version>-fat.jar
+#
+# Upstream's build-publish / release-cut-rc / release-promote workflows publish
+# to NRG's JFrog through NrgXnat/xnat-ci-workflows with NRG's credentials, which
+# this org doesn't have, so they are removed here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write # gh release create
+
+# One group per ref: GitHub keeps one pending run per group, so a shared group would let a pull request run
+# cancel a queued main run before it creates the Release.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21" # 3.9.x compiles for Java 21 against XNAT 1.10.1
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and build the fat jar
+        run: ./gradlew test fatJar
+
+      - name: Create the GitHub Release for this version
+        if: github.ref == 'refs/heads/main' # PRs and other branches only test and build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver=$(sed -nE 's/^version[[:space:]]+"([^"]+)".*/\1/p' build.gradle | head -1)
+          [ -n "$ver" ] || { echo "::error::no version in build.gradle"; exit 1; }
+          case "$ver" in *SNAPSHOT*) echo "$ver is a snapshot; not releasing"; exit 0;; esac
+          jar="build/libs/container-service-${ver}-fat.jar"
+          [ -f "$jar" ] || { echo "::error::$jar not built"; ls -l build/libs; exit 1; }
+          # gh release view also finds drafts, and a run cancelled during gh release create can leave one behind,
+          # whose download URL is a 404. Only a published Release counts as released.
+          if draft=$(gh release view "$ver" --json isDraft -q .isDraft 2>/dev/null); then
+            [ "$draft" = false ] || { echo "::error::Release $ver is a draft; publish or delete it"; exit 1; }
+            echo "Release $ver already exists; leaving it alone."
+            exit 0
+          fi
+          # gh release create ignores --target when the tag exists, and would attach this jar to that tag's commit.
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$ver" -q .sha 2>/dev/null) && [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $ver already points at $tag_sha, not $GITHUB_SHA"; exit 1
+          fi
+          sha=$(sha256sum "$jar" | cut -d' ' -f1)
+          notes=$(awk -v v="## $ver" '$0==v{on=1;next} on&&/^## /{exit} on' CHANGELOG.md)
+          gh release create "$ver" "$jar" --target "$GITHUB_SHA" --title "$ver" \
+            --notes "$(printf '%s\n\nsha256 `%s`  %s\n' "$notes" "$sha" "$(basename "$jar")")"
+          { echo "## Released $ver"; echo "\`$(basename "$jar")\` sha256 \`$sha\`"; } >> "$GITHUB_STEP_SUMMARY"

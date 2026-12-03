@@ -1,5 +1,32 @@
 # Changelog
 
+## 3.9.1-INTERNAL
+
+An Embark build, not an NRG release: 3.9.0 plus the upstream changes below, which are on `dev` (4.0.0) but in no 3.9.x release. `dev` requires XNAT 1.11, so sites on XNAT 1.10 get them here. Same coordinates as upstream (`org.nrg.xnatx.plugins:container-service`); the `-INTERNAL` suffix marks the build.
+
+### Improvements
+* [#24](https://github.com/NrgXnat/container-service/pull/24): On a project's **Configure Commands** tab, each command's name now appears under its description when the two differ, and *Filter by Command* matches either one, so the commands an orchestration lists can be found. The **Command Orchestration** tab now explains that an orchestration is listed only after all of its commands are enabled for the project.
+* [#25](https://github.com/NrgXnat/container-service/pull/25): The command lists in the admin **Set up / Update orchestration** dialog are sorted by name, with numbers in natural order, and each one has a filter box. Commands that can't follow the first command (a different context) are no longer listed. A command that's already selected stays listed, with its warning icon. Choosing the blank entry for the first command no longer throws an error. Removing the first command now updates the later lists to the new first command's context. An orchestration that still holds a command that no longer fits can't be saved until that command is replaced; with three or more commands it used to save without it. Removing the last command no longer leaves the removed command's context on the next one added.
+* [#29](https://github.com/NrgXnat/container-service/pull/29): The site admin **Installed Images and Commands** panel has one search box for all images, in place of a filter row in each image's table. It matches command names and descriptions, XNAT action names and descriptions, and image names, and a visibility menu sits next to it. Images with no match are hidden while a search is active, and the search is kept when the list refreshes. Images with no commands are listed by a name search only while hidden images are shown. While they're hidden, the panel says how many of them match.
+
+### Bugfixes
+* [#32](https://github.com/NrgXnat/container-service/pull/32): Listing every container no longer loads them all into memory at once. `GET /xapi/containers` and `GET /xapi/projects/{project}/containers`, without `nonfinalized=true`, used to read the whole list, with each container's history, mounts, inputs and outputs, before writing any of it. On a site with a large container history one request could run XNAT out of memory, and it kept going after the client gave up. The list is now read 100 containers at a time and each batch is written out before the next is read, so memory use no longer grows with the number of containers, and the request stops when the client disconnects. Each batch loads its containers' history, mounts, inputs and outputs in a few queries, instead of a few per container. Looking up a container by name (`GET /xapi/container/name/{name}` and `GET /xapi/projects/{project}/containers/name/{name}`) read the same full list, and now reads it the same way and stops at the first match.
+    * The response is otherwise unchanged, except that containers are listed in database id order. The order was not defined before.
+    * If an error happens after the response has started, the status stays 200. The response holds the containers written so far, a closing `]`, and then XNAT's error message as plain text. A strict JSON parser rejects it, but a lenient one, such as Jackson with its default settings, reads a shorter list without an error.
+    * Optional, for a large site: the tables these queries read have no index on their container column, so each query scans the whole table. These indexes make the list faster, and every container lookup too. `CONCURRENTLY` builds them without blocking writes, before or after the upgrade:
+      ```sql
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_history_container_entity ON xhbm_container_entity_history (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_input_container_entity ON xhbm_container_entity_input (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_mount_container_entity ON xhbm_container_entity_mount (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_output_container_entity ON xhbm_container_entity_output (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_log_paths_container_entity ON xhbm_container_entity_log_paths (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_swarm_constraints_container_entity ON xhbm_container_entity_swarm_constraints (container_entity);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_entity_output_tags_container_entity_output ON xhbm_container_entity_output_tags (container_entity_output);
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_xhbm_container_mount_files_entity_container_entity_mount ON xhbm_container_mount_files_entity (container_entity_mount);
+      ```
+      An interrupted `CONCURRENTLY` build leaves an invalid index behind, which `IF NOT EXISTS` then skips and queries don't use. `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` lists any; drop each with `DROP INDEX CONCURRENTLY` and run its statement again.
+* [#30](https://github.com/NrgXnat/container-service/pull/30): On the Docker backend, a container whose exit event was lost no longer stays "Running" forever. The Docker daemon keeps only its last 256 events, so on a busy host a container's `die` could be gone before the status updater's next poll. The updater now checks Docker for containers that exited without an event and finalizes them, and logs a warning for each. Containers already stuck this way are finalized on the first run after upgrade, if they still exist in Docker. Swarm and Kubernetes are unchanged.
+
 ## 3.9.0
 
 ### Compatibility

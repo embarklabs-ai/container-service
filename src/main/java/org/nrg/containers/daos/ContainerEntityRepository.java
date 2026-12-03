@@ -5,10 +5,13 @@ import org.apache.commons.lang3.StringUtils;
 import org.hibernate.Hibernate;
 import org.hibernate.criterion.Criterion;
 import org.hibernate.criterion.MatchMode;
+import org.hibernate.criterion.Order;
 import org.hibernate.criterion.Projection;
 import org.hibernate.criterion.Projections;
 import org.hibernate.criterion.Restrictions;
 import org.hibernate.sql.JoinType;
+import org.nrg.containers.events.model.DockerContainerEvent;
+import org.nrg.containers.jms.requests.ContainerRequest;
 import org.nrg.containers.model.container.ContainerBuildDirRow;
 import org.nrg.containers.model.container.entity.ContainerEntity;
 import org.nrg.containers.model.container.entity.ContainerEntityHistory;
@@ -100,6 +103,39 @@ public class ContainerEntityRepository extends AbstractHibernateDAO<ContainerEnt
                 .setProjection(Projections.property("id"))
                 .list();
         return ids == null ? Collections.emptyList() : ids;
+    }
+
+    /**
+     * Backend ids of the plain Docker containers that, as far as we know, have not exited: not finalized or
+     * finalizing, not queued for finalizing, and with no "die" recorded as their status. Used by
+     * ContainerStatusUpdater to find containers whose "die" event Docker never delivered.
+     */
+    @Nonnull
+    @SuppressWarnings("unchecked")
+    public List<String> retrieveDockerContainerIdsWithNoExit() {
+        final List<Object[]> rows = getSession()
+                .createCriteria(ContainerEntity.class)
+                .add(Restrictions.conjunction()
+                        .add(Restrictions.eq("backend", Backend.DOCKER))
+                        .add(Restrictions.isNotNull("containerId"))
+                        .add(getNonFinalizedCriterion())
+                )
+                .setProjection(Projections.projectionList()
+                        .add(Projections.property("containerId"))
+                        .add(Projections.property("status")))
+                .list();
+        if (rows == null) {
+            return Collections.emptyList();
+        }
+        final List<String> containerIds = new ArrayList<>();
+        for (final Object[] row : rows) {
+            final String status = (String) row[1];
+            if (status.equals(DockerContainerEvent.EXIT_STATUS) || status.startsWith(ContainerRequest.inQueueStatusPrefix)) {
+                continue;
+            }
+            containerIds.add((String) row[0]);
+        }
+        return containerIds;
     }
 
     /**
@@ -301,6 +337,38 @@ public class ContainerEntityRepository extends AbstractHibernateDAO<ContainerEnt
     @Nonnull
     public List<ContainerEntity> getAll(final String project) {
         return initializeAndReturnList(findByProperty("project", project));
+    }
+
+    /**
+     * The next batch of the containers {@link #findAllEnabled()} returns, in id order: up to {@code batchSize} enabled
+     * containers with ids above {@code afterId}, initialized.
+     */
+    @Nonnull
+    public List<ContainerEntity> getAllAfter(final long afterId, final int batchSize) {
+        return getBatchAfter(Restrictions.eq(ENABLED_PROPERTY, true), afterId, batchSize);
+    }
+
+    /**
+     * The next batch of the containers {@link #getAll(String)} returns, in id order: up to {@code batchSize} of the
+     * project's containers with ids above {@code afterId}, initialized. A null project means containers without one,
+     * as it does there.
+     */
+    @Nonnull
+    public List<ContainerEntity> getAllAfter(@Nullable final String project, final long afterId, final int batchSize) {
+        return getBatchAfter(project == null ? Restrictions.isNull("project") : Restrictions.eq("project", project),
+                             afterId, batchSize);
+    }
+
+    @Nonnull
+    private List<ContainerEntity> getBatchAfter(final Criterion criterion, final long afterId, final int batchSize) {
+        final List list = getSession()
+                .createCriteria(ContainerEntity.class)
+                .add(criterion)
+                .add(Restrictions.gt("id", afterId))
+                .addOrder(Order.asc("id"))
+                .setMaxResults(batchSize)
+                .list();
+        return initializeAndReturnList(list);
     }
 
     @Nonnull

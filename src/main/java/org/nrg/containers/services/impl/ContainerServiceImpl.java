@@ -9,7 +9,9 @@ import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Striped;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.io.FileUtils;
@@ -20,6 +22,7 @@ import org.nrg.action.ClientException;
 import org.nrg.containers.api.ContainerControlApi;
 import org.nrg.containers.api.LogType;
 import org.nrg.containers.events.model.ContainerEvent;
+import org.nrg.containers.events.model.DockerContainerEvent;
 import org.nrg.containers.events.model.KubernetesStatusChangeEvent;
 import org.nrg.containers.events.model.ServiceTaskEvent;
 import org.nrg.containers.exceptions.BadRequestException;
@@ -130,13 +133,16 @@ import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -177,6 +183,11 @@ public class ContainerServiceImpl implements ContainerService {
     public static final DateTimeFormatter[] DATETIME_PARSING_FORMATTERS = {DateTimeFormatter.ISO_OFFSET_DATE_TIME, DateTimeFormatter.ISO_DATE_TIME};
     public static final DateTimeFormatter DATETIME_OUTPUT_FORMATTER = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
     public static final ZoneId UTC = ZoneId.of("UTC");
+
+    // Recording a Docker exit is serialized per container: the real "die" and the status updater's report of the
+    // same exit can be consumed at the same time, and only the first may be recorded and finalize the container.
+    @SuppressWarnings("UnstableApiUsage") // Striped is marked as @Beta in our guava version, but not in current version
+    private static final Striped<Lock> dockerExitLocks = Striped.lazyWeakLock(4096);
 
     private final ContainerControlApi containerControlApi;
     private final ContainerEntityService containerEntityService;
@@ -369,8 +380,45 @@ public class ContainerServiceImpl implements ContainerService {
     }
 
     @Override
+    public Iterable<Container> getAllInBatches() {
+        return inBatches(afterId -> containerEntityService.getAllAfter(afterId, ContainerEntity.BATCH_SIZE));
+    }
+
+    @Override
+    public Iterable<Container> getAllInBatches(final String project) {
+        return inBatches(afterId -> containerEntityService.getAllAfter(project, afterId, ContainerEntity.BATCH_SIZE));
+    }
+
+    /**
+     * Reads {@code batchAfter(id)}, the batch after the given id, one batch at a time as the result is iterated.
+     */
+    private Iterable<Container> inBatches(final LongFunction<List<ContainerEntity>> batchAfter) {
+        return () -> new AbstractIterator<Container>() {
+            private Iterator<Container> batch = Collections.emptyIterator();
+            private long lastId = Long.MIN_VALUE;
+            private boolean lastBatch = false;
+
+            @Override
+            protected Container computeNext() {
+                while (!batch.hasNext()) {
+                    if (lastBatch) {
+                        return endOfData();
+                    }
+                    final List<ContainerEntity> entities = batchAfter.apply(lastId);
+                    lastBatch = entities.size() < ContainerEntity.BATCH_SIZE;
+                    if (!entities.isEmpty()) {
+                        lastId = entities.get(entities.size() - 1).getId();
+                    }
+                    batch = toPojo(entities).iterator();
+                }
+                return batch.next();
+            }
+        };
+    }
+
+    @Override
     public Container getByName(String project, String name, Boolean nonfinalized) {
-        List<Container> all = getAll(nonfinalized, project);
+        final Iterable<Container> all = Boolean.TRUE.equals(nonfinalized) ? getAll(true, project) : getAllInBatches(project);
         for(Container container : all){
             if (container.containerName() != null && container.containerName().contentEquals(name)){
                 return container;
@@ -381,7 +429,7 @@ public class ContainerServiceImpl implements ContainerService {
 
     @Override
     public Container getByName(String name, Boolean nonfinalized) {
-        List<Container> all = getAll(nonfinalized);
+        final Iterable<Container> all = Boolean.TRUE.equals(nonfinalized) ? getAll(true) : getAllInBatches();
         for(Container container : all){
             if (container.containerName() != null && container.containerName().contentEquals(name)){
                 return container;
@@ -406,6 +454,12 @@ public class ContainerServiceImpl implements ContainerService {
     @Nonnull
     public List<Long> retrieveNonfinalizedServiceIds() {
         return containerEntityService.retrieveNonfinalizedServiceIds();
+    }
+
+    @Override
+    @Nonnull
+    public List<String> retrieveDockerContainerIdsWithNoExit() {
+        return containerEntityService.retrieveDockerContainerIdsWithNoExit();
     }
 
     @Override
@@ -868,7 +922,27 @@ public class ContainerServiceImpl implements ContainerService {
         // events we have already seen, e.g. the kubernetes informer's initial LIST after a restart reports
         // pods that terminated long ago. Such an event can still carry an id we have not recorded yet,
         // but it must not be acted on again.
-        Container containerWithAddedEvent = addContainerEventToHistory(event, userI);
+        Container containerWithAddedEvent;
+        if (event instanceof DockerContainerEvent && event.isExitStatus()) {
+            // The history insert commits when addContainerEventToHistory returns, so holding the lock across the
+            // check and the insert means a second exit event for this container sees the first one's row.
+            final Lock exitLock = dockerExitLocks.get(container.databaseId());
+            exitLock.lock();
+            try {
+                final Container current = retrieve(event.backendId());
+                if (current != null && hasRecordedDockerExit(current)) {
+                    // A Docker container exits once. This is the same exit reported a second time, e.g. the "die"
+                    // event arriving after the status updater already reported the exit itself, or the other way round.
+                    log.debug("Container {} already has an exit recorded, skipping addl event {}", container.containerOrServiceId(), event);
+                    return;
+                }
+                containerWithAddedEvent = addContainerEventToHistory(event, userI);
+            } finally {
+                exitLock.unlock();
+            }
+        } else {
+            containerWithAddedEvent = addContainerEventToHistory(event, userI);
+        }
         final boolean eventAlreadyRecorded = containerWithAddedEvent == null;
         if (eventAlreadyRecorded) {
             containerWithAddedEvent = container;
@@ -918,6 +992,12 @@ public class ContainerServiceImpl implements ContainerService {
         }
 
         log.debug("Done processing container event: {}", event);
+    }
+
+    private static boolean hasRecordedDockerExit(final Container container) {
+        return container.history().stream()
+                .anyMatch(history -> "event".equals(history.entityType()) &&
+                        DockerContainerEvent.EXIT_STATUS.equals(history.status()));
     }
 
     @Override

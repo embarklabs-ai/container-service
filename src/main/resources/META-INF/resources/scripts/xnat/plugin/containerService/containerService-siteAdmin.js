@@ -1729,29 +1729,60 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
         }
     };
 
+    // the text the panel's search matches for a command: its name and description, and those of each of its XNAT actions
+    function commandSearchText(command){
+        var text = [command.name, command.description];
+        (command.xnat || []).forEach(function(wrapper){
+            text.push(wrapper.name, wrapper.description);
+        });
+        return text.filter(Boolean).join('\n').toLowerCase();
+    }
+
     commandListManager.filterCommandList = filterCommandList = function(){
-        // check all active filters
-        var clmTable = $(document).find('table.enabled-commands'),
-            commandFilterKey = clmTable.find('input.filter-name').val().toLowerCase() || false,
-            visibilityFilterKey = clmTable.find('input.filter-visibility').val().toLowerCase() || false;
+        // one search and one visibility filter for every image in the panel
+        var $filterBar = $('#image-filter-bar'),
+            searchKey = ($filterBar.find('input.filter-name').val() || '').trim().toLowerCase(),
+            visibilityFilterKey = $filterBar.find('select.filter-visibility').val() || '',
+            $images = $('#image-list-container').find('.imageContainer'),
+            imagesShown = 0,
+            hiddenMatches = 0,
+            loading = false;
 
-        var rowsToFilter = $(clmTable).find('tr.enabled-commands-listing');
-        if (!commandFilterKey &&  !visibilityFilterKey) {
-            rowsToFilter.removeClass('hidden');
-        } else {
-            rowsToFilter.each(function(){
-                // show this row only if filters are empty or have values matching the command or container
+        $images.each(function(){
+            var $image = $(this),
+                $rows = $image.find('tr.enabled-commands-listing'),
+                // a search that matches the image's name shows all of the image's commands
+                imageMatches = !searchKey || String($image.data('name')).toLowerCase().indexOf(searchKey) >= 0,
+                rowsShown = 0;
+
+            if (!$image.find('table.enabled-commands').length) loading = true;
+
+            $rows.each(function(){
                 var showRow = (
-                    ($(this).prop('title').toLowerCase().indexOf(commandFilterKey) >= 0 || !commandFilterKey ) &&
-                    ($(this).data('visibility').toLowerCase().indexOf(visibilityFilterKey) >= 0 || !visibilityFilterKey ))
+                    (imageMatches || String($(this).data('search')).indexOf(searchKey) >= 0) &&
+                    ($(this).data('visibility') === visibilityFilterKey || !visibilityFilterKey ));
 
-                if (showRow) {
-                    $(this).removeClass('hidden')
-                } else {
-                    $(this).addClass('hidden')
-                }
-            })
-        }
+                $(this).toggleClass('hidden', !showRow);
+                if (showRow) rowsShown++;
+            });
+
+            // while a filter is active, hide an image that has nothing to show for it.
+            // An image with no commands can only match by its name, and the "hidden images" toggle still decides whether it is listed.
+            var showImage = (!searchKey && !visibilityFilterKey) || rowsShown > 0 ||
+                (!$rows.length && searchKey && imageMatches && !visibilityFilterKey);
+
+            $image.css('display', showImage ? '' : 'none');
+            if (showImage && !$image.hasClass('hidden')) imagesShown++;
+            if (showImage && $image.hasClass('hidden')) hiddenMatches++;
+        });
+
+        // only report "no match" while a filter is active, and say so when the only matches are hidden images
+        var filterActive = !!(searchKey || visibilityFilterKey);
+        $filterBar.find('.no-filter-matches')
+            .text(hiddenMatches === 0 ? 'No commands or images match.' :
+                hiddenMatches === 1 ? '1 matching image is hidden.' :
+                hiddenMatches + ' matching images are hidden.')
+            .toggleClass('hidden', !filterActive || loading || !$images.length || imagesShown > 0);
     }
 
 
@@ -1780,39 +1811,6 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
             .th('<b>Version</b>')
             .th('<b>Visibility</b>')
             .th({html: '<b>Actions</b>' });
-
-        // add master switch
-        clmTable.tr({ addClass: 'header-row', 'style': { 'background-color': '#f3f3f3' }})
-            .td([ spawn('div',[filterCommandLabel()]) ])
-            .td()
-            .td()
-            .td()
-            .td([ spawn('div',[filterVisibility()]) ])
-            .td();
-
-        function filterCommandLabel(){
-            return spawn('input', {
-                addClass: 'filter-data filter-name',
-                type: 'text',
-                title: 'Filter on the command name',
-                placeholder: 'Filter by Command',
-                style: { width: 'calc(100% - 12px)'},
-                onkeyup: XNAT.plugin.containerService.commandListManager.filterCommandList
-                })
-        }
-
-
-        function filterVisibility(){
-            return spawn('input', {
-                addClass: 'filter-data filter-visibility',
-                type: 'text',
-                title: 'Filter on command visibility',
-                placeholder: 'Filter by Visibility',
-                style: { width: 'calc(100% - 12px)'},
-                onkeyup: XNAT.plugin.containerService.commandListManager.filterCommandList
-                })
-        }
-
 
         function viewLink(item, text){
             return spawn('a.link|href=#!', {
@@ -1882,7 +1880,7 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                     } else {
                         xnatActions = 'N/A';
                     }
-                    clmTable.tr({title: command.name, addClass: 'enabled-commands-listing',  data: {id: command.id, name: command.name, image: command.image, visibility: command.visibility }})
+                    clmTable.tr({title: command.name, addClass: 'enabled-commands-listing',  data: {id: command.id, name: command.name, image: command.image, visibility: command.visibility, search: commandSearchText(command) }})
                         .td([viewLink(command, command.name), ]).addClass('name')
                         .td(xnatActions)
                         .td('N/A')
@@ -1906,6 +1904,15 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
 
                 imageFilterManager.refresh();
             }
+
+            // the list is rebuilt after every change to an image or command, so apply the current search to the new table
+            commandListManager.filterCommandList();
+        }).fail(function(){
+            // still give the image a table, so the panel doesn't wait on it forever
+            clmTable.tr({title: 'Commands could not be loaded'})
+                .td({colSpan: '6', html: 'Commands could not be loaded'});
+            $commandListContainer.append(clmTable.table);
+            commandListManager.filterCommandList();
         });
     };
 
@@ -1945,6 +1952,31 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                 spawn('span.pull-right', { style: { 'margin-top': '-4px' }}, buttonSet)
             ])
         ]));
+
+        // the header and footer are rebuilt on every refresh. The filter bar is built once, so a refresh keeps the search.
+        var $filterBar = $('#image-filter-bar');
+        if (!$filterBar.children().length) {
+            $filterBar.append(spawn('!',[
+                spawn('input', {
+                    addClass: 'filter-data filter-name',
+                    type: 'text',
+                    title: 'Search by command name, command description, XNAT action or image name',
+                    placeholder: 'Search commands and images',
+                    oninput: commandListManager.filterCommandList
+                }),
+                spawn('select', {
+                    addClass: 'filter-data filter-visibility',
+                    title: 'Filter on command visibility',
+                    onchange: commandListManager.filterCommandList
+                }, [
+                    spawn('option', { value: '' }, 'Any visibility'),
+                    spawn('option', { value: 'public' }, 'Public'),
+                    spawn('option', { value: 'private' }, 'Private'),
+                    spawn('option', { value: 'protected' }, 'Protected')
+                ]),
+                spawn('p.no-filter-matches.hidden', 'No commands or images match.')
+            ]));
+        }
         var $hideableImages = $(document).find('.imageContainer.no-commands');
         if ($hideableImages.length) {
             $footer.empty().append(spawn('div.pull-right.pad5v',[
@@ -2142,7 +2174,7 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                         imageListManager.images.push(imageInfo);
 
 
-                        $manager.append(spawn('div.imageContainer',[
+                        $manager.append(spawn('div.imageContainer', { data: { name: imageInfo.imageName }}, [
                             spawn('h3.imageTitle',[
                                 imageInfo.imageName,
                                 spawn( 'span.pull-right',[
@@ -2159,6 +2191,9 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                         console.log('Image ['+imageInfo['image-id']+'] has no tag information and was ignored.');
                     }
                 })
+
+                // apply the current search to the new images before their commands load, so they don't show unfiltered
+                commandListManager.filterCommandList();
 
             } else {
                 $manager.append(spawn('p',['There are no images installed in this XNAT.']));
@@ -2186,6 +2221,7 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                 .find('span').html(hiddenImagesMessage($hideableImages.length, true));
             $hideableImages.addClass('hidden');
         }
+        commandListManager.filterCommandList();
     });
 
     imageListManager.refresh = imageListManager.refreshTable = function(container){
@@ -2978,31 +3014,14 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                 });
 
                 panel.on('change','.orchestrationWrapperSelect.first', function(){
-                    contexts = $(this).find('option:selected').data('contexts').split(' ');
+                    const selectedContexts = $(this).find('option:selected').data('contexts');
+                    contexts = selectedContexts ? selectedContexts.split(' ') : [];
 
-                    // disable any command that doesn't match the available contexts for the parent
+                    // drop any command that doesn't match the available contexts for the parent
                     $('.orchestrationWrapperSelect:not(.first)').each(function(){
                         const $select = $(this);
-                        let selectedAndDisabled = false;
-                        $select.find('option').each(function(){
-                            const $option = $(this);
-                            const command = Object.values(commandOptions).find(o => o['wrapper-id'] == $option.val());
-                            if ($option.text() === '' || !command || !command.enabled) {
-                                return;
-                            }
-                            $option.prop('disabled', true);
-
-                            let commandContexts = $option.data('contexts') || '';
-                            commandContexts = commandContexts.split(' ');
-
-                            if (commandContexts.filter(c => contexts.includes(c)).length > 0) {
-                                $option.prop('disabled', false);
-                            }
-
-                            if ($option.is(':selected') && $option.prop('disabled')) {
-                                selectedAndDisabled = true;
-                            }
-                        });
+                        refreshOptions($select);
+                        const selectedAndDisabled = $select.find('option:selected').prop('disabled');
 
                         if (selectedAndDisabled) {
                             appendDisabledWarning($select, 'This command runs in a different context than its predecessor');
@@ -3039,46 +3058,75 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                 }
 
                 function setFirst(firstSel, prev) {
-                    firstSel.find('option').prop('disabled', false);
-                    firstSel.parents('div.element-wrapper').find('div.description').text(firstDesc);
                     firstSel.addClass('first');
+                    refreshOptions(firstSel);
+                    firstSel.parents('div.element-wrapper').find('div.description').text(firstDesc);
                     if (prev) {
                         prev.removeClass('first');
                         prev.parents('div.element-wrapper').find('div.description').text('');
                     }
-                    if (prev || removeDisabledWarning(firstSel)) {
-                        firstSel.change();
-                    }
+                    // the context now comes from this command, so the later lists always need rebuilding
+                    firstSel.change();
                 }
 
-                function makeFormattedOptions(wid) {
+                // site-enabled commands only, sorted by label (case-insensitive, "tool-2" before "tool-10")
+                function sortedCommandOptions() {
+                    return Object.values(commandOptions)
+                        .filter(option => option.enabled)
+                        .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base', numeric: true }));
+                }
+
+                function makeFormattedOptions(wid, first, filterKey) {
+                    filterKey = (filterKey || '').toLowerCase();
                     let formattedOptions = [spawn('option',{ selected: true })];
-                    Object.values(commandOptions).forEach(function(option){
-                        let disabled = !option.enabled;
-                        if (!disabled && contexts.length > 0) {
-                            disabled |= option.contexts.filter(c => contexts.includes(c)).length === 0
-                        }
-                         if (!disabled) {
+                    sortedCommandOptions().forEach(function(option){
+                        const selected = !!wid && wid == option['wrapper-id'];
+                        const outOfContext = !first && contexts.length > 0 &&
+                            option.contexts.filter(c => contexts.includes(c)).length === 0;
+                        const matchesFilter = !filterKey || option.label.toLowerCase().indexOf(filterKey) >= 0;
+                        // keep the current selection listed, so a no-longer-valid choice still shows with its warning
+                        if (selected || (!outOfContext && matchesFilter)) {
                             formattedOptions.push(spawn('option',{
                                 value: option['wrapper-id'],
                                 data: { contexts: option.contexts.join(' ') },
                                 html: option.label,
-                                disabled: disabled,
-                                selected: wid && wid === option['wrapper-id']
+                                disabled: outOfContext,
+                                selected: selected
                             }));
-                         }
+                        }
                     });
                     return formattedOptions;
+                }
+
+                function refreshOptions($select) {
+                    const filterKey = $select.closest('div.element-wrapper').find('input.orchestrationWrapperFilter').val();
+                    // not $select.val(): jQuery ignores a selected option that is disabled, which would drop the selection
+                    const wid = $select.find('option:selected').val();
+                    const options = makeFormattedOptions(wid, $select.hasClass('first'), filterKey);
+                    $select.empty().append(options);
+                }
+
+                function spawnWrapperFilter() {
+                    return spawn('input.orchestrationWrapperFilter', {
+                        type: 'text',
+                        placeholder: 'Filter commands',
+                        title: 'Narrow the command list below by name',
+                        style: { display: 'block', width: '200px', marginBottom: '4px' },
+                        onkeyup: function(){
+                            refreshOptions($(this).closest('div.element-wrapper').find('select.orchestrationWrapperSelect'));
+                        }
+                    });
                 }
 
                 function spawnWrapperSelect(i, wid) {
                     return spawn('div.panel-element', [
                         spawn('label.element-label', {style: 'cursor:move'}, 'Command'),
                         spawn('div.element-wrapper',[
+                            spawnWrapperFilter(),
                             spawn('label',[
                                 spawn ('select', {
                                     classes: 'orchestrationWrapperSelect ' + (i===0 ? 'first' : ''),
-                                }, makeFormattedOptions(wid)),
+                                }, makeFormattedOptions(wid, i === 0)),
                                 spawn('span.close.text-error', {
                                     style: 'cursor:pointer',
                                     title: 'Remove command',
@@ -3086,7 +3134,12 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                                         const parentPanel = $(this).closest('div.panel-element');
                                         if (parentPanel.find('.orchestrationWrapperSelect.first').length > 0) {
                                             const firstSel = $('div#orchestrationWrappers').find('.orchestrationWrapperSelect:not(.first)').first();
-                                            setFirst(firstSel);
+                                            if (firstSel.length > 0) {
+                                                setFirst(firstSel);
+                                            } else {
+                                                // no command left to set the context
+                                                contexts = [];
+                                            }
                                         }
                                         parentPanel.remove();
                                     }
@@ -3165,14 +3218,16 @@ XNAT.plugin.containerService.assignProjectlauncher = assignProjectlauncher = get
                             'haltOnCommandFailure': panel.find('#orchestration-haltOnCommandFailure').is(':checked'),
                             'wrapperIds': []
                         };
-                        data.wrapperIds = panel.find('select.orchestrationWrapperSelect').map(function() {
-                            return $(this).val();
-                        }).get();
+                        // native map, not jQuery's: jQuery drops the null that .val() returns for a disabled
+                        // (out-of-context) selection, which would save the orchestration without that command
+                        data.wrapperIds = panel.find('select.orchestrationWrapperSelect').get().map(function(select) {
+                            return $(select).val();
+                        });
                         const errors = [];
                         if (!data.name) {
                             errors.push(spawn('li', 'You must specify a name for the orchestration'));
                         }
-                        if (data.wrapperIds.length < 2 || data.wrapperIds.includes('')) {
+                        if (data.wrapperIds.length < 2 || data.wrapperIds.includes('') || data.wrapperIds.includes(null)) {
                             errors.push(spawn('li', 'You must select 2 or more commands, remove any blank entries, ' +
                                 'and ensure no warnings are present'));
                         }
