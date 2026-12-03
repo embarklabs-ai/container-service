@@ -25,8 +25,10 @@ on:
 permissions:
   contents: write # gh release create
 
+# One group per ref: GitHub keeps one pending run per group, so a shared group would let a pull request run
+# cancel a queued main run before it creates the Release.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -54,9 +56,16 @@ jobs:
           case "$ver" in *SNAPSHOT*) echo "$ver is a snapshot; not releasing"; exit 0;; esac
           jar="build/libs/container-service-${ver}-fat.jar"
           [ -f "$jar" ] || { echo "::error::$jar not built"; ls -l build/libs; exit 1; }
-          if gh release view "$ver" >/dev/null 2>&1; then
+          # gh release view also finds drafts, and a run cancelled during gh release create can leave one behind,
+          # whose download URL is a 404. Only a published Release counts as released.
+          if draft=$(gh release view "$ver" --json isDraft -q .isDraft 2>/dev/null); then
+            [ "$draft" = false ] || { echo "::error::Release $ver is a draft; publish or delete it"; exit 1; }
             echo "Release $ver already exists; leaving it alone."
             exit 0
+          fi
+          # gh release create ignores --target when the tag exists, and would attach this jar to that tag's commit.
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$ver" -q .sha 2>/dev/null) && [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $ver already points at $tag_sha, not $GITHUB_SHA"; exit 1
           fi
           sha=$(sha256sum "$jar" | cut -d' ' -f1)
           notes=$(awk -v v="## $ver" '$0==v{on=1;next} on&&/^## /{exit} on' CHANGELOG.md)
