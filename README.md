@@ -10,7 +10,7 @@ Full documentation is on the [XNAT wiki](https://wiki.xnat.org/container-service
 
 ## Getting the jar
 ### Download
-Releases are posted on the repository's [Releases page](https://github.com/NrgXnat/container-service/releases) on GitHub. Download the `container-service-<version>-fat.jar` for the version you want (probably the latest release) and [deploy it to XNAT](#deploy-to-xnat).
+This repository's builds are on its [Releases page](https://github.com/embarklabs-ai/container-service/releases). Download the `container-service-<version>-fat.jar` for the version you want and [deploy it to XNAT](#deploy-to-xnat). Upstream releases are on [NrgXnat's Releases page](https://github.com/NrgXnat/container-service/releases).
 
 ### Build the jar
 Building the plugin requires JDK 21. If you clone the source repository, you can build an XNAT plugin jar by running
